@@ -37,7 +37,7 @@
 #import <IOKit/hid/IOHIDManager.h>
 #import <limits.h>
 
-#define TBKEEP_VERSION "1.2.8-adaptive.experimental"
+#define TBKEEP_VERSION "1.2.9-adaptive.experimental"
 
 @interface BrightnessSystemClient : NSObject
 - (id)copyPropertyForKey:(id)key;
@@ -408,6 +408,15 @@ static const double kBlankAfter = 59.0;
 @property BOOL suspended;
 @property double awakeSince;
 @property NSUInteger ticks;
+@property BOOL adaptive;
+@property long long adaptiveDisplay;
+@property double minimum;
+@property double goal;
+@property double candidate;
+@property double lastRequest;
+@property double settled;
+@property double lastTarget;
+@property BOOL wasIdle;
 @property NSUInteger checksWithoutTouchBar;
 @end
 
@@ -418,12 +427,72 @@ static const double kBlankAfter = 59.0;
   self.dimming = [[NSClassFromString(@"DFRBrightnessClient") alloc] init];
 }
 
+// A successful CoreBrightness request can settle at a nearby representable level.
+// Keep the observed pair only while both the request and readback stay stable.
+- (void)resetAdaptive {
+  self.goal = self.candidate = self.lastRequest = self.settled = self.lastTarget = NAN;
+  self.adaptiveDisplay = 0;
+}
+
+- (double)adaptiveLux { return AmbientLux(self.display); }
+
+- (void)adjustAdaptive:(double)current autoOn:(BOOL)autoOn {
+  double floor = self.level;
+  if (self.adaptiveDisplay != self.display || floor != self.minimum || autoOn || !isfinite(current))
+    [self resetAdaptive];
+  self.adaptiveDisplay = self.display;
+  self.minimum = floor;
+
+  // Ignore a single small fluctuation. Sustained changes and large jumps pass.
+  double lux = [self adaptiveLux];
+  double raw = isfinite(lux) ? AmbientTarget(floor, lux) : floor;
+  if (!isfinite(self.goal) || !isfinite(lux) || fabs(raw - self.goal) >= 0.04 ||
+      fabs(raw - self.candidate) <= 0.005) {
+    self.goal = raw;
+    self.candidate = NAN;
+  } else {
+    self.candidate = raw;
+  }
+
+  if (isfinite(self.lastRequest)) {
+    if (!isfinite(self.settled) && fabs(current - self.lastRequest) <= 0.012)
+      self.settled = current;
+    if (!isfinite(self.settled) || fabs(current - self.settled) > 0.0001)
+      self.lastRequest = self.settled = self.lastTarget = NAN;
+  }
+  // Step from the requested value to avoid accumulating quantization error.
+  double base = isfinite(self.lastTarget) ? self.lastTarget : current;
+  double target = self.goal;
+  if (isfinite(base)) target = fmin(base + 0.025, fmax(base - 0.025, target));
+  self.level = fmax(floor, target);
+  BOOL below = isfinite(current) && current + 0.000001 < floor;
+  // At maximum there is no higher request, even if the device reports slightly less.
+  BOOL atLimit = self.lastRequest == 1 && isfinite(self.settled);
+  if (!autoOn && (!below || atLimit) && isfinite(current) &&
+      (fabs(current - self.level) <= 0.005 ||
+       (isfinite(self.settled) && fabs(self.level - self.lastTarget) < 0.000001))) return;
+
+  // If rounding placed the panel below the minimum, request a little headroom.
+  double request = self.level;
+  if (below && isfinite(self.settled) && self.lastRequest >= floor)
+    request = fmin(1.0, fmax(request, self.lastRequest + floor - current + 0.001));
+  BOOL ok = ApplyLevel(self.brightness, self.display, request);
+  self.lastTarget = ok ? self.level : NAN;
+  self.lastRequest = ok ? request : NAN;
+  self.settled = NAN;
+  Log(@"adaptive %.2f%% %@ (readback %.4f, floor %.0f%%)", request * 100,
+      ok ? @"applied" : @"failed", current, floor * 100);
+}
+
 // Re-reads the settings and puts the Touch Bar back on its level if anything changed it.
 - (void)enforce:(NSString *)reason {
   self.level = SavedLevel();
+  self.adaptive = NO;
+  if ([reason isEqualToString:@"wake"]) { self.wasIdle = NO; [self resetAdaptive]; }
 
   self.display = TouchBarDisplay(self.brightness, self.dimming);
   if (self.display < 0) {  // the brightness service may have restarted
+    [self resetAdaptive];
     [self connect];
     self.display = TouchBarDisplay(self.brightness, self.dimming);
   }
@@ -442,17 +511,23 @@ static const double kBlankAfter = 59.0;
   self.skipDim = SkipDimStage() && !isnan(self.level);
   self.fade = self.skipDim && UseHardwareFade(self.display);
 
+  self.adaptive = self.display != kIntelHIDDisplay && isfinite(self.level) && AmbientMode(self.display);
+  if (!self.adaptive) { self.wasIdle = NO; [self resetAdaptive]; }
   BOOL autoOn = NO;
   double current = CurrentLevel(self.brightness, self.display, &autoOn, NULL);
   if (isnan(self.level)) {
     if (!autoOn && ApplyAuto(self.brightness, self.display)) Log(@"paused: macOS controls the Touch Bar (%@)", reason);
     return;
   }
-  if (AmbientMode(self.display)) {
-    if (self.display != kIntelHIDDisplay && !ReportsTouchBarType(self.brightness, self.display, YES)) {
-      Log(@"Adaptive brightness suspended: could not verify Touch Bar display type");
+  if (self.adaptive) {
+    if (self.suspended || self.wasIdle || !ReportsTouchBarType(self.brightness, self.display, YES)) {
+      [self resetAdaptive];
       return;
     }
+    [self adjustAdaptive:current autoOn:autoOn];
+    return;
+  }
+  if (AmbientMode(self.display)) {
     double lux = AmbientLux(self.display);
     if (isfinite(lux)) {
       // Smooth the output rather than raw lux: a strong flashlight must not
@@ -568,7 +643,15 @@ static const double kBlankAfter = 59.0;
 }
 
 - (void)tick {
-  if (++self.ticks % 4 == 0) [self enforce:@"check"];
+  BOOL woke = NO;
+  if (self.adaptive && !self.suspended) {
+    long long step = [self.dimming getDimmingStep];
+    woke = self.wasIdle && step == 1;
+    self.wasIdle = step == kStepDim || step == kStepOff;
+  }
+  ++self.ticks;
+  if (woke) [self enforce:@"wake"];
+  else if (self.ticks % (self.adaptive ? 2 : 4) == 0) [self enforce:@"check"];
   if (self.display == kIntelHIDDisplay || self.blackBar || self.poweredOff) {
     [self updateIdle];
     return;

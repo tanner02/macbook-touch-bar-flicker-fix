@@ -1,6 +1,6 @@
 # MacBook Pro Touch Bar Flickering Fix
 
-> **Apple silicon preview · 1.2.8** — This branch adds an optional automatic brightness minimum for M1/M2 Touch Bar Macs. It has only been tested with simulated Apple silicon readings. [Install this preview](#install), then [test the sensor](#experimental-apple-silicon-minimum).
+> **Apple silicon preview · 1.2.9** — This branch adds an optional automatic brightness minimum for M1/M2 Touch Bar Macs. The original maintainer tested 1.2.8 on an M1. The 1.2.9 changes still need hardware testing. [Install this preview](#install), then [test the sensor](#experimental-apple-silicon-minimum).
 
 > **Experimental Intel/T2 support** tested on MacBookPro15,2 with macOS 15.8.2. After installation, run `tbkeep 20` for automatic brightness with a 20% minimum. Intel defaults to a 60% minimum and a direct fade to off after 59 seconds of inactivity. Use `tbkeep dim off` for native dimming. Long-term flicker prevention and full sleep/wake recovery remain unverified.
 
@@ -59,7 +59,15 @@ tbkeep 20         # Resume automatic adjustment with a 20% minimum on Intel/T2
 
 On a Touch Bar M1 or M2, try `tbkeep light` in a dark room and again in bright light. If the readings follow the light, run `tbkeep 20 --adaptive` to set a 20% minimum. The setting persists across logins. Use `tbkeep 20` to return to fixed brightness on Apple silicon or `tbkeep auto` to restore native control.
 
-This experiment has only been tested with simulated Apple silicon readings. Activation requires a sensor reading and a confirmed Touch Bar display. If readings later become unavailable, the agent uses the minimum. The sensor fallback uses the Apple HID event identifiers documented in [IOHIDKit](https://github.com/macmade/IOHIDKit).
+Activation requires a sensor reading and a confirmed Touch Bar display. If readings later become unavailable, brightness gradually returns to the minimum. The sensor fallback uses the Apple HID event identifiers documented in [IOHIDKit](https://github.com/macmade/IOHIDKit).
+
+### What changed in 1.2.9
+
+[The upstream maintainer tested 1.2.8](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix/issues/1#issuecomment-7694851221) on an M1 MacBook Pro (MacBookPro17,1, macOS 27.2.1). With a 60% minimum, a flashlight raised reported brightness from 218 to 357 nits and back. The original flashes did not recur during that test. The maintainer noticed uneven transitions and redundant brightness requests.
+
+In Apple silicon adaptive mode, 1.2.9 remembers how the panel responded to the last successful request. It filters small light fluctuations and adjusts by up to 2.5 percentage points per second. It requests the minimum immediately if the active reading falls below it. The panel can still pass through lower brightness levels during wake.
+
+To retest, run `tbkeep 60 --adaptive`, vary the light, then hold it steady. Check `tail -f ~/Library/Logs/tbkeep.log` for repeated requests at the same level. Please report the output of `tbkeep version`, whether the transitions look smoother, and what happens after idle wake or lid sleep. Long-term battery impact and M2 behavior remain unverified.
 
 ## Everyday commands
 
@@ -136,7 +144,7 @@ We tested on a 13-inch MacBook Pro (M1, 2020) running macOS 27.
 - **It's brighter in the dark.** The Touch Bar no longer dims itself in a dark room.
 - **It hides the problem, it doesn't repair it.** The screen may get worse with time. If the flicker comes back (often in winter), raise the level, for example with `tbkeep 80`.
 - **It uses hidden macOS settings.** A future macOS update could change them. If that happens, tbkeep stops itself and the Touch Bar goes back to normal. Nothing breaks.
-- **We've tested one Mac so far:** a 13-inch MacBook Pro (M1, 2020) on macOS 27. Other Touch Bar MacBook Pros (2016 to 2022) may work. If yours doesn't, please [open an issue](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix/issues) and paste the output of `tbkeep version`.
+- **Original upstream test model:** a 13-inch MacBook Pro (M1, 2020) on macOS 27. Other Touch Bar MacBook Pros (2016 to 2022) may work. If yours doesn't, please [open an issue](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix/issues) and paste the output of `tbkeep version`.
 
 ## Other things you can try
 
