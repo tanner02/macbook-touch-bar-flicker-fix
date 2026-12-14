@@ -37,7 +37,7 @@
 #import <IOKit/hid/IOHIDManager.h>
 #import <limits.h>
 
-#define TBKEEP_VERSION "1.2.7-ambient.experimental"
+#define TBKEEP_VERSION "1.2.8-adaptive.experimental"
 
 @interface BrightnessSystemClient : NSObject
 - (id)copyPropertyForKey:(id)key;
@@ -252,7 +252,7 @@ static BOOL IntelApply(double level) {
 }
 
 // Host-side ambient mode: never writes a custom firmware curve.
-static double AmbientLux(void) {
+static double HIDElementLux(void) {
   IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, 0);
   if (!manager) return NAN;
   IOHIDManagerSetDeviceMatching(manager, (__bridge CFDictionaryRef)@{
@@ -282,13 +282,52 @@ static double AmbientLux(void) {
   return lux;
 }
 
+// Some Macs expose ambient light only as an Apple vendor HID event.
+// Resolve private entry points at runtime so unsupported systems can still
+// run fixed brightness. Event identifiers: github.com/macmade/IOHIDKit
+static double EventLux(void) {
+  CFTypeRef (*create)(CFAllocatorRef) = dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCreate");
+  void (*match)(CFTypeRef, CFDictionaryRef) = dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientSetMatching");
+  CFArrayRef (*services)(CFTypeRef) = dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCopyServices");
+  CFTypeRef (*event)(CFTypeRef, uint32_t, int64_t, int64_t) = dlsym(RTLD_DEFAULT, "IOHIDServiceClientCopyEvent");
+  double (*value)(CFTypeRef, uint32_t) = dlsym(RTLD_DEFAULT, "IOHIDEventGetFloatValue");
+  if (!create || !match || !services || !event || !value) return NAN;
+  CFTypeRef client = create(kCFAllocatorDefault);
+  if (!client) return NAN;
+  match(client, (__bridge CFDictionaryRef)@{@"PrimaryUsagePage":@0xff00, @"PrimaryUsage":@4});
+  CFArrayRef devices = services(client);
+  double lux = NAN;
+  for (CFIndex i = 0; devices && i < CFArrayGetCount(devices); ++i) {
+    const uint32_t ambientEvent = 12;
+    CFTypeRef sample = event(CFArrayGetValueAtIndex(devices, i), ambientEvent, 0, 0);
+    if (!sample) continue;
+    double reading = value(sample, ambientEvent << 16);
+    CFRelease(sample);
+    if (isfinite(reading) && reading >= 0 && reading <= 200000) {
+      lux = reading;
+      break;
+    }
+  }
+  if (devices) CFRelease(devices);
+  CFRelease(client);
+  return lux;
+}
+
+static double AmbientLux(long long display) {
+  double lux = HIDElementLux();
+  if (isfinite(lux) || display == kIntelHIDDisplay) return lux;
+  return EventLux();
+}
+
 // Own approximate response, not Apple's curve: floor below 10 lux; full at 1000 lux.
 static double AmbientTarget(double floor, double lux) {
   double response = fmin(1.0, fmax(0.0, log10(fmax(10.0, lux) / 10.0) / 2.0));
   return floor + (1.0 - floor) * response;
 }
 static BOOL AmbientMode(long long display) {
-  return display == kIntelHIDDisplay && ![ReadSetting(@"mode") isEqualToString:@"fixed"];
+  NSString *mode = ReadSetting(@"mode");
+  return display == kIntelHIDDisplay ? ![mode isEqualToString:@"fixed"] :
+         display > 0 && [mode isEqualToString:@"adaptive"];
 }
 
 static BOOL ReportsTouchBarType(BrightnessSystemClient *brightness, long long display, BOOL requireType) {
@@ -331,9 +370,13 @@ static double CurrentLevel(BrightnessSystemClient *brightness, long long display
 
 static BOOL ApplyLevel(BrightnessSystemClient *brightness, long long display, double level) {
   if (display == kIntelHIDDisplay) return IntelApply(level);
+  id wasAuto = [brightness copyPropertyForKey:@"DisplayBrightnessAuto" andDisplay:display];
   BOOL autoOff = [brightness setProperty:@NO withKey:@"DisplayBrightnessAuto" andDisplay:display];
+  if (!autoOff) return NO;
   BOOL levelSet = [brightness setProperty:@{@"Brightness" : @(level)} withKey:@"DisplayBrightness" andDisplay:display];
-  return autoOff && levelSet;
+  if (!levelSet && [wasAuto isKindOfClass:NSNumber.class] && [wasAuto boolValue])
+    [brightness setProperty:@YES withKey:@"DisplayBrightnessAuto" andDisplay:display];
+  return levelSet;
 }
 
 static BOOL ApplyAuto(BrightnessSystemClient *brightness, long long display) {
@@ -406,7 +449,11 @@ static const double kBlankAfter = 59.0;
     return;
   }
   if (AmbientMode(self.display)) {
-    double lux = AmbientLux();
+    if (self.display != kIntelHIDDisplay && !ReportsTouchBarType(self.brightness, self.display, YES)) {
+      Log(@"Adaptive brightness suspended: could not verify Touch Bar display type");
+      return;
+    }
+    double lux = AmbientLux(self.display);
     if (isfinite(lux)) {
       // Smooth the output rather than raw lux: a strong flashlight must not
       // keep driving brightness upward after the light has been removed.
@@ -616,7 +663,8 @@ static BOOL ApplySaved(BrightnessSystemClient *brightness, long long display) {
   double saved = SavedLevel();
   if (isnan(saved)) return ApplyAuto(brightness, display);
   if (AmbientMode(display)) {
-    double lux = AmbientLux();
+    if (display != kIntelHIDDisplay && !ReportsTouchBarType(brightness, display, YES)) return NO;
+    double lux = AmbientLux(display);
     if (isfinite(lux)) saved = AmbientTarget(saved, lux);
   }
   return ApplyLevel(brightness, display, saved);
@@ -704,6 +752,7 @@ static void PrintHelp(void) {
   printf("tbkeep %s - MacBook Pro Touch Bar flicker fix\n\n"
          "  tbkeep              show status\n"
          "  tbkeep 70           set Intel/T2 minimum or Apple silicon fixed level (5-100)\n"
+         "  tbkeep 50 --adaptive  experimental automatic minimum (Apple silicon)\n"
          "  tbkeep fixed 40     switch to fixed brightness at 40%%\n"
          "  tbkeep light        read ambient sensor without changing brightness\n"
          "  tbkeep try          find the lowest level with no flicker\n"
@@ -756,7 +805,7 @@ int main(int argc, const char *argv[]) {
       return 0;
     }
     if ([command isEqualToString:@"light"]) {
-      double lux = AmbientLux();
+      double lux = AmbientLux(display);
       if (!isfinite(lux)) { fprintf(stderr, "Ambient sensor unavailable.\n"); return 1; }
       double floor = SavedLevel();
       if (!isfinite(floor)) { printf("Ambient light: %.3f lux (fix paused)\n", lux); return 0; }
@@ -785,11 +834,12 @@ int main(int argc, const char *argv[]) {
     }
 
     BOOL requestFixed = [command isEqualToString:@"fixed"];
-    BOOL ambient = !requestFixed && display == kIntelHIDDisplay;
+    BOOL adaptive = !requestFixed && argc == 3 && [option isEqualToString:@"--adaptive"];
+    BOOL ambient = !requestFixed && (display == kIntelHIDDisplay || adaptive);
     NSString *number = requestFixed ? option : command;
     if ([number hasSuffix:@"%"]) number = [number substringToIndex:number.length - 1];
     NSInteger percent = number.integerValue;
-    if (argc > (requestFixed ? 3 : 2) || percent < 5 || percent > 100 ||
+    if (argc > ((requestFixed || adaptive) ? 3 : 2) || percent < 5 || percent > 100 ||
         [number rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound) {
       PrintHelp();
       return 1;
@@ -797,14 +847,20 @@ int main(int argc, const char *argv[]) {
     double level = percent / 100.0;
     double target = level;
     if (ambient) {
-      double lux = AmbientLux();
+      double lux = AmbientLux(display);
+      if (display != kIntelHIDDisplay &&
+          (!isfinite(lux) || !ReportsTouchBarType(brightness, display, YES))) {
+        fprintf(stderr, "Cannot verify the light sensor and Touch Bar. Settings unchanged.\n");
+        return 1;
+      }
       if (isfinite(lux)) target = AmbientTarget(level, lux);
     }
     if (!ApplyLevel(brightness, display, target)) {
       fprintf(stderr, "Failed to apply Touch Bar brightness.\n");
       return 1;
     }
-    if (!SaveLevel([NSString stringWithFormat:@"%.2f", level], ambient ? @"ambient" : @"fixed")) {
+    NSString *mode = ambient ? (display == kIntelHIDDisplay ? @"ambient" : @"adaptive") : @"fixed";
+    if (!SaveLevel([NSString stringWithFormat:@"%.2f", level], mode)) {
       if (!ApplySaved(brightness, display)) fprintf(stderr, "Could not restore brightness.\n");
       return 1;
     }

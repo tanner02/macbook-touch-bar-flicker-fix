@@ -1,5 +1,7 @@
 # MacBook Pro Touch Bar Flickering Fix
 
+> **Apple silicon preview · 1.2.8** — This branch adds an optional automatic brightness minimum for M1/M2 Touch Bar Macs. It has only been tested with simulated Apple silicon readings. [Install this preview](#install), then [test the sensor](#experimental-apple-silicon-minimum).
+
 > **Experimental Intel/T2 support** tested on MacBookPro15,2 with macOS 15.8.2. After installation, run `tbkeep 20` for automatic brightness with a 20% minimum. Intel defaults to a 60% minimum and a direct fade to off after 59 seconds of inactivity. Use `tbkeep dim off` for native dimming. Long-term flicker prevention and full sleep/wake recovery remain unverified.
 
 **Stop the white flashes and flicker on your MacBook Pro Touch Bar.** It's free and open source, takes about 5 minutes, and needs no admin password.
@@ -30,8 +32,8 @@ Low brightness can trigger flicker on a worn Touch Bar. tbkeep holds a fixed bri
 2. Copy these three lines, paste them into Terminal and press `Return`:
 
    ```sh
-   git clone https://github.com/tanner02/macbook-touch-bar-flicker-fix.git
-   cd macbook-touch-bar-flicker-fix
+   git clone --branch experimental/apple-silicon-adaptive --single-branch https://github.com/tanner02/macbook-touch-bar-flicker-fix.git tbkeep-preview
+   cd tbkeep-preview
    ./install.sh
    ```
 
@@ -53,6 +55,12 @@ tbkeep fixed 50   # Hold brightness at 50%
 tbkeep 20         # Resume automatic adjustment with a 20% minimum on Intel/T2
 ```
 
+### Experimental Apple silicon minimum
+
+On a Touch Bar M1 or M2, try `tbkeep light` in a dark room and again in bright light. If the readings follow the light, run `tbkeep 20 --adaptive` to set a 20% minimum. The setting persists across logins. Use `tbkeep 20` to return to fixed brightness on Apple silicon or `tbkeep auto` to restore native control.
+
+This experiment has only been tested with simulated Apple silicon readings. Activation requires a sensor reading and a confirmed Touch Bar display. If readings later become unavailable, the agent uses the minimum. The sensor fallback uses the Apple HID event identifiers documented in [IOHIDKit](https://github.com/macmade/IOHIDKit).
+
 ## Everyday commands
 
 Brightness values range from 5 to 100. A fresh install uses a 60% minimum on Intel/T2 or 60% fixed brightness on Apple silicon.
@@ -60,6 +68,7 @@ Brightness values range from 5 to 100. A fresh install uses a 60% minimum on Int
 | Command | What it does |
 |---|---|
 | `tbkeep 50` | Sets a 50% automatic minimum on Intel/T2 or 50% fixed brightness on Apple silicon |
+| `tbkeep 50 --adaptive` | Experimental 50% minimum on Apple silicon |
 | `tbkeep fixed 50` | Holds brightness at 50% |
 | `tbkeep try` | Tests fixed levels and saves the first flicker-free level plus a small margin |
 | `tbkeep auto` | Pauses the fix and restores native automatic brightness and idle behavior |
@@ -82,7 +91,7 @@ Upgrades preserve explicit choices. Run `tbkeep dim fade` to switch an existing 
 | Command | What it shows |
 |---|---|
 | `tbkeep` or `tbkeep status` | Current mode, saved level, idle behavior, brightness and background job status |
-| `tbkeep light` | Intel/T2 light sensor reading and target for the saved percentage |
+| `tbkeep light` | Light sensor reading and target for the saved percentage |
 | `tbkeep check` | Whether tbkeep detects the Touch Bar |
 | `tbkeep version` | Version and Mac model |
 | `tbkeep help` | Available commands |
