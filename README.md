@@ -1,6 +1,6 @@
 # MacBook Pro Touch Bar Flickering Fix
 
-> **Apple silicon preview · 1.2.9** — This branch adds an optional automatic brightness minimum for M1/M2 Touch Bar Macs. The original maintainer tested 1.2.8 on an M1. The 1.2.9 changes still need hardware testing. [Install this preview](#install), then [test the sensor](#experimental-apple-silicon-minimum).
+> **Apple silicon preview · 1.3.0-adaptive.experimental** — This branch adds an optional automatic brightness minimum for M1/M2 Touch Bar Macs. The original maintainer tested 1.2.8 on an M1. The current build still needs hardware testing. [Install this preview](#install), then [test the sensor](#experimental-apple-silicon-minimum).
 
 > **Experimental Intel/T2 support** tested on MacBookPro15,2 with macOS 15.8.2. After installation, run `tbkeep 20` for automatic brightness with a 20% minimum. Intel defaults to a 60% minimum and a direct fade to off after 59 seconds of inactivity. Use `tbkeep dim off` for native dimming. Long-term flicker prevention and full sleep/wake recovery remain unverified.
 
@@ -27,6 +27,10 @@ You probably have the same problem if several of these are true:
 Low brightness can trigger flicker on a worn Touch Bar. tbkeep holds a fixed brightness or, on Intel/T2, adjusts it to ambient light above a minimum you choose.
 
 ## Install
+
+This fork incorporates [upstream v1.3.0](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix/releases/tag/v1.3.0) sleep and update safeguards. The installer preserves saved settings and rolls back the previous helper and login configuration if the replacement fails to load. On Intel/T2, `tbkeep 50` still sets an automatic minimum and `tbkeep fixed 50` holds a constant level.
+
+This fork incorporates [upstream v1.3.0](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix/releases/tag/v1.3.0) sleep and update safeguards. The installer preserves saved settings and rolls back the previous helper and login configuration if the replacement fails to load. On Intel/T2, `tbkeep 50` still sets an automatic minimum and `tbkeep fixed 50` holds a constant level.
 
 1. Open **Terminal**: press `Cmd + Space`, type `Terminal`, then press `Return`.
 2. Copy these three lines, paste them into Terminal and press `Return`:

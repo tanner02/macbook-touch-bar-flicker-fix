@@ -91,6 +91,16 @@ On Intel/T2, `tbkeep N` saves the floor in `level` and selects `ambient` in `mod
 
 ### Idle behavior
 
-The Intel/T2 default, `tbkeep dim fade`, checks for normal power and full scaling after 59 seconds of inactivity. It sends HID report 1 directly from step 1 to 4, skipping step 2. On input it restores step 1 and factor 1000, then checks the result. A `wake-pending` file lets the agent recover after a restart. Sleep defers restoration until wake. An explicit `dim off` preserves native handling.
+The Intel/T2 default, `tbkeep dim fade`, checks for normal power and full scaling after 59 seconds of inactivity. It sends HID report 1 directly from step 1 to 4, skipping step 2. On input it restores step 1 and factor 1000, then checks the result. A `wake-pending` file lets the agent recover after a restart. The agent tracks system sleep, screen sleep and inactive sessions independently. Work resumes after all three clear. If a hardware off request reports failure after recording the wake marker, the agent attempts recovery before another fade. An explicit `dim off` preserves native handling.
 
 With `tbkeep dim on`, the agent presents a black modal NSTouchBar after 59 seconds without input, just before the fade observed at 60 seconds on MacBookPro15,2. Other systems may have different timing. The overlay leaves hardware power management to macOS. It checks for input every 50 ms while visible and has no timed reveal. Input, sleep, session changes, `dim off` and `auto` dismiss it. If the private AppKit methods are unavailable, native dimming continues.
+
+
+## Regression tests
+
+Run `bash tests/run.sh` on macOS with Command Line Tools. The suite compiles both CPU architectures, simulates controller failures and overlapping sleep states, and exercises installer rollback in a temporary home using a mock login service. It does not install a helper or change hardware brightness.
+
+
+## Regression tests
+
+Run `bash tests/run.sh` on macOS with Command Line Tools. The suite compiles both CPU architectures, simulates controller failures and overlapping sleep states, and exercises installer rollback in a temporary home using a mock login service. It does not install a helper or change hardware brightness.
