@@ -36,7 +36,7 @@
 #import <IOKit/hid/IOHIDManager.h>
 #import <limits.h>
 
-#define TBKEEP_VERSION "1.3.0-adaptive.experimental"
+#define TBKEEP_VERSION "1.3.1-adaptive.experimental"
 
 @interface BrightnessSystemClient : NSObject
 - (id)copyPropertyForKey:(id)key;
@@ -211,7 +211,15 @@ static double IntelLevel(BOOL *autoOn, double *nits) {
   return result;
 }
 
-static BOOL IntelApply(double level) {
+// Native idle dimming can happen independently of tbkeep's own idle timer.
+// Only automate an active, unscaled bar. Unknown state waits for the next check.
+static BOOL IntelActive(IOHIDDeviceRef device) {
+  uint8_t power[11];
+  return ReadReport(device, 1, power, sizeof(power)) && power[1] == 5 &&
+         power[2] == 1 && ReadLE32(power + 7) == 1000;
+}
+
+static BOOL IntelApply(double level, BOOL requireActive) {
   IOHIDDeviceRef device = IntelBacklight();
   uint8_t caps[116], previous[14];
   BOOL ok = IntelCaps(device, caps);
@@ -237,7 +245,8 @@ static BOOL IntelApply(double level) {
     for (int i = 0; i < 4; i++) value[2+i] = (target >> (8*i)) & 0xff;
     ok = ReadReport(device, 3, previous, sizeof(previous));
     if (!ok) { CloseIntel(device); return NO; }
-    ok = IntelAuto(device, caps, NO) &&
+    if (requireActive && !IntelActive(device)) { CloseIntel(device); return NO; }
+    ok = (originalAuto == 1 || IntelAuto(device, caps, NO)) &&
          IOHIDDeviceSetReport(device, kIOHIDReportTypeFeature, 3, value, sizeof(value)) == 0;
     uint8_t check[14];
     if (ok) ok = ReadReport(device, 3, check, 14) &&
@@ -374,7 +383,7 @@ static double CurrentLevel(BrightnessSystemClient *brightness, long long display
 }
 
 static BOOL ApplyLevel(BrightnessSystemClient *brightness, long long display, double level) {
-  if (display == kIntelHIDDisplay) return IntelApply(level);
+  if (display == kIntelHIDDisplay) return IntelApply(level, NO);
   if (!ReportsTouchBarType(brightness, display)) return NO;
   id previous = [brightness copyPropertyForKey:@"DisplayBrightnessAuto" andDisplay:display];
   if (![previous isKindOfClass:NSNumber.class]) return NO;
@@ -387,7 +396,7 @@ static BOOL ApplyLevel(BrightnessSystemClient *brightness, long long display, do
 }
 
 static BOOL ApplyAuto(BrightnessSystemClient *brightness, long long display) {
-  if (display == kIntelHIDDisplay) return IntelApply(NAN);
+  if (display == kIntelHIDDisplay) return IntelApply(NAN, NO);
   if (!ReportsTouchBarType(brightness, display)) return NO;
   return [brightness setProperty:@YES withKey:@"DisplayBrightnessAuto" andDisplay:display];
 }
@@ -410,6 +419,7 @@ static const double kBlankAfter = 59.0;
 @property BOOL skipDim;
 @property BOOL fade;
 @property BOOL poweredOff;
+@property BOOL ambientPaused;
 @property NSUInteger fadeAttempts;
 @property BOOL overlayUnavailable;
 @property(strong) NSTouchBar *blackBar;
@@ -526,6 +536,19 @@ static const double kBlankAfter = 59.0;
   self.skipDim = mode != NativeIdle && !isnan(self.level);
   self.fade = self.skipDim && mode == IntelFade;
   if (self.poweredOff || self.blackBar) return;
+  BOOL intelAmbient = self.display == kIntelHIDDisplay && isfinite(self.level) && AmbientMode(self.display);
+  if (intelAmbient) {
+    IOHIDDeviceRef device = IntelBacklight();
+    BOOL active = IntelActive(device);
+    CloseIntel(device);
+    if (!active) {
+      if (!self.ambientPaused) Log(@"Ambient updates paused: Touch Bar dimmed, off or unavailable");
+      self.ambientPaused = YES;
+      return;
+    }
+    if (self.ambientPaused) Log(@"Ambient updates resumed: Touch Bar active");
+  }
+  self.ambientPaused = NO;
   self.adaptive = self.display != kIntelHIDDisplay && isfinite(self.level) && AmbientMode(self.display);
   if (!self.adaptive) { self.wasIdle = NO; [self resetAdaptive]; }
 
@@ -538,14 +561,14 @@ static const double kBlankAfter = 59.0;
   }
   if (!isfinite(current)) { [self resetAdaptive]; return; }
   if (self.adaptive) {
-    if (self.suspended || self.wasIdle || !ReportsTouchBarType(self.brightness, self.display)) {
+    if (self.suspended || self.wasIdle || [self.dimming getDimmingStep] != 1 || !ReportsTouchBarType(self.brightness, self.display)) {
       [self resetAdaptive];
       return;
     }
     [self adjustAdaptive:current autoOn:autoOn];
     return;
   }
-  if (AmbientMode(self.display)) {
+  if (intelAmbient) {
     double lux = AmbientLux(self.display);
     if (isfinite(lux)) {
       // Smooth the output rather than raw lux: a strong flashlight must not
@@ -557,7 +580,7 @@ static const double kBlankAfter = 59.0;
     } // Sensor unavailable? Keep the saved minimum.
   }
   if (autoOn || fabs(current - self.level) > 0.005) {
-    BOOL ok = ApplyLevel(self.brightness, self.display, self.level);
+    BOOL ok = intelAmbient ? IntelApply(self.level, YES) : ApplyLevel(self.brightness, self.display, self.level);
     Log(@"level %.0f%% %@ (%@; it was %@)", self.level * 100, ok ? @"applied" : @"FAILED to apply", reason,
         autoOn ? @"on auto" : [NSString stringWithFormat:@"%.0f%%", current * 100]);
   }
