@@ -162,7 +162,7 @@ fi
 echo
 "$DEST/tbkeep" status
 echo
-echo "Check the background job and brightness above. Intel/T2 defaults to hardware fade. Use tbkeep dim off for native dimming."
+echo "Check the background job and brightness above. Intel/T2 defaults to tbkeep dim hold. Use tbkeep dim off for native dimming."
 if [ "$(readlink "$LINK" || true)" != "$DEST/tbkeep" ]; then
   echo "Use the full path to avoid running a different program: \"$DEST/tbkeep\" help"
   exit 0

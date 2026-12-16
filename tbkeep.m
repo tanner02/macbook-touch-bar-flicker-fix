@@ -17,7 +17,7 @@
 //   tbkeep              show status
 //   tbkeep 70           set the current level or ambient minimum to 70%
 //   tbkeep try          step through levels to find the lowest one with no flicker
-//   tbkeep dim on|fade|off   on: skip dimming; fade: Intel hardware off; off: native
+//   tbkeep dim on|fade|off|hold   hold: native timing; on: skip dimming; fade: Intel hardware off; off: native
 //   tbkeep auto         pause the fix and give the Touch Bar back to macOS
 //   tbkeep uninstall    remove tbkeep completely
 //   tbkeep run          background mode (started at login by ~/Library/LaunchAgents/local.tbkeep.plist)
@@ -36,7 +36,7 @@
 #import <IOKit/hid/IOHIDManager.h>
 #import <limits.h>
 
-#define TBKEEP_VERSION "1.3.1-intel.experimental"
+#define TBKEEP_VERSION "1.3.2-intel.experimental"
 
 @interface BrightnessSystemClient : NSObject
 - (id)copyPropertyForKey:(id)key;
@@ -89,11 +89,12 @@ static double SavedLevel(void) {
 
 static const long long kIntelHIDDisplay = LLONG_MAX;
 // Accept both the original fork overlay setting and the upstream spelling.
-typedef NS_ENUM(int, IdleMode) { NativeIdle, AppleSkip, IntelOverlay, IntelFade };
+typedef NS_ENUM(int, IdleMode) { NativeIdle, AppleSkip, IntelOverlay, IntelFade, IntelHold };
 static IdleMode IdleSetting(long long display) {
   NSString *setting = ReadSetting(@"dim");
   if (display == kIntelHIDDisplay) {
-    if (!setting.length || [setting isEqualToString:@"fade"]) return IntelFade;
+    if (!setting.length || [setting isEqualToString:@"hold"]) return IntelHold;
+    if ([setting isEqualToString:@"fade"]) return IntelFade;
     if ([setting isEqualToString:@"overlay"] || [setting isEqualToString:@"skip"]) return IntelOverlay;
     return NativeIdle;
   }
@@ -379,6 +380,12 @@ static const double kBlankAfter = 59.0;
 @property double level;
 @property BOOL skipDim;
 @property BOOL fade;
+@property BOOL hold;
+@property BOOL holdDone;
+@property double lastActiveIdle;
+@property double observedDimIdle;
+@property(strong) NSTimer *holdTimer;
+@property IOHIDDeviceRef holdDevice;
 @property BOOL poweredOff;
 @property BOOL ambientPaused;
 @property NSUInteger fadeAttempts;
@@ -412,6 +419,8 @@ static const double kBlankAfter = 59.0;
     self.display = TouchBarDisplay(self.brightness, self.dimming);
   }
   if (self.display < 0) {
+    self.hold = NO;
+    [self stopHold];
     self.skipDim = NO;
     if (++self.checksWithoutTouchBar == 30) Log(@"no Touch Bar display found yet; still checking");
     return;
@@ -425,7 +434,9 @@ static const double kBlankAfter = 59.0;
   }
   self.checksWithoutTouchBar = 0;
   IdleMode mode = IdleSetting(self.display);
-  self.skipDim = mode != NativeIdle && !isnan(self.level);
+  self.hold = mode == IntelHold && isfinite(self.level);
+  if (!self.hold) [self stopHold];
+  self.skipDim = mode != NativeIdle && !self.hold && !isnan(self.level);
   self.fade = self.skipDim && mode == IntelFade;
   if (self.poweredOff || self.blackBar) return;
   BOOL intelAmbient = self.display == kIntelHIDDisplay && isfinite(self.level) && AmbientMode(self.display);
@@ -465,6 +476,67 @@ static const double kBlankAfter = 59.0;
     Log(@"level %.0f%% %@ (%@; it was %@)", self.level * 100, ok ? @"applied" : @"FAILED to apply", reason,
         autoOn ? @"on auto" : [NSString stringWithFormat:@"%.0f%%", current * 100]);
   }
+}
+
+// Watch only during inactivity. One attempt per idle cycle, no power or wake commands.
+- (void)stopHold {
+  [self.holdTimer invalidate];
+  self.holdTimer = nil;
+  CloseIntel(self.holdDevice);
+  self.holdDevice = NULL;
+  self.holdDone = NO;
+  self.lastActiveIdle = 0;
+}
+
+- (void)pollHold {
+  double idle = [self idleSeconds];
+  if (!self.hold || self.suspended || self.display != kIntelHIDDisplay ||
+      self.poweredOff || self.blackBar || !isfinite(idle) || idle < 10 || idle > 180) {
+    [self stopHold];
+    return;
+  }
+  if (self.holdDone) return;
+  if (!self.holdDevice) self.holdDevice = IntelBacklight();
+  IOHIDDeviceRef device = self.holdDevice;
+  uint8_t b[11];
+  if (ReadReport(device, 1, b, sizeof b) && b[1] == 5) {
+    if (b[2] == 1 && ReadLE32(b+7) == 1000) {
+      self.lastActiveIdle = idle;
+      // Learn only from actual transitions. Keep watching outside the learned
+      // window so a changed system timeout can be detected and relearned.
+      BOOL nearDim = fabs(idle - self.observedDimIdle) <= 0.6;
+      for (int seconds = 30; seconds <= 60; seconds += 15)
+        nearDim |= fabs(idle - seconds) <= 0.6;
+      NSTimeInterval interval = nearDim ? 0.0125 : self.observedDimIdle ? 0.1 : 0.05;
+      if (!self.holdTimer || self.holdTimer.timeInterval != interval) {
+        [self.holdTimer invalidate];
+        __weak Keeper *owner = self;
+        self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:interval repeats:YES block:^(NSTimer *timer) {
+          (void)timer;
+          [owner pollHold];
+        }];
+      }
+      return;
+    }
+    // Require a previously observed active state. Never brighten an already idle bar on launch.
+    if (self.holdTimer && b[2] == 2 && ReadLE32(b+7) == 150 &&
+        idle >= self.lastActiveIdle && idle - self.lastActiveIdle < 1.0) {
+      self.observedDimIdle = idle;
+      uint8_t confirm[11], caps[116];
+      if (IdleSetting(self.display) == IntelHold && isfinite(SavedLevel()) &&
+          IntelCaps(device, caps) && caps[3] == 1 &&
+          ReadReport(device, 1, confirm, sizeof confirm) && !memcmp(b, confirm, sizeof b) &&
+          [self idleSeconds] >= 10) {
+        uint8_t hold[11] = {1,5,2,0,0,0,0,232,3};
+        BOOL ok = !IOHIDDeviceSetReport(device, kIOHIDReportTypeFeature, 1, hold, sizeof hold) &&
+          ReadReport(device, 1, confirm, sizeof confirm) && confirm[1] == 5 &&
+          confirm[2] == 2 && ReadLE32(confirm+7) == 1000;
+        Log(@"Intel idle hold %@", ok ? @"verified" : @"unconfirmed; leaving control to macOS");
+      }
+    }
+  }
+  [self stopHold];
+  self.holdDone = YES;
 }
 
 // Request step 4 directly. Never enter step 2 or change the ambient setting.
@@ -591,6 +663,7 @@ static const double kBlankAfter = 59.0;
 // Screen sleep, system sleep and switching users can overlap.
 - (void)handleSleep:(BOOL)entering reason:(NSUInteger)reason {
   if (entering) {
+    [self stopHold];
     self.suspended |= reason;
     [self endIdle];
   } else {
@@ -607,6 +680,7 @@ static const double kBlankAfter = 59.0;
   if (self.suspended) return;
   if (++self.ticks % 4 == 0) [self enforce:@"check"];
   if (self.display == kIntelHIDDisplay || self.blackBar || self.poweredOff) {
+    if (self.hold && !self.holdTimer) [self pollHold];
     if (self.skipDim || self.blackBar || self.poweredOff) [self updateIdle];
     else self.fadeAttempts = 0;
     return;
@@ -632,7 +706,7 @@ static int Run(void) {
   [keeper enforce:@"start"];
   Log(@"tbkeep %s running: level %@, dim stage %@", TBKEEP_VERSION,
       isnan(keeper.level) ? @"auto (paused)" : [NSString stringWithFormat:@"%.0f%%", keeper.level * 100],
-      keeper.fade ? @"fade" : keeper.skipDim ? @"skipped" : @"kept");
+      keeper.hold ? @"hold" : keeper.fade ? @"fade" : keeper.skipDim ? @"skipped" : @"kept");
 
   NSNotificationCenter *center = NSWorkspace.sharedWorkspace.notificationCenter;
   NSArray *pairs = @[
@@ -687,6 +761,7 @@ static int Status(BrightnessSystemClient *brightness, long long display) {
                                                : [NSString stringWithFormat:@"%.0f%%", saved * 100].UTF8String);
   IdleMode mode = IdleSetting(display);
   printf("Dim stage:      %s\n", isnan(saved) ? "paused" :
+         mode == IntelHold ? "hold brightness until native off" :
          mode == IntelFade ? "hardware fade after 59s idle" :
          mode == IntelOverlay ? "black overlay after 59s idle" :
          mode == AppleSkip ? "skipped (dark during idle)" : "kept (macOS default)");
@@ -695,7 +770,7 @@ static int Status(BrightnessSystemClient *brightness, long long display) {
        ![NSTouchBar respondsToSelector:@selector(dismissSystemModalTouchBar:)]))
     puts("Overlay unavailable on this macOS. Native dimming continues.");
   if (display == kIntelHIDDisplay && !isnan(saved) && mode == NativeIdle)
-    puts("Idle flicker?   Try tbkeep dim fade or tbkeep dim on. Restore with tbkeep dim off.");
+    puts("Idle flicker?   Try tbkeep dim hold. Restore with tbkeep dim off.");
   if (!isfinite(current) || !isfinite(nits)) puts("Touch Bar now:  unavailable");
   else printf("Touch Bar now:  %s, %.0f nits\n", autoOn ? "auto-brightness" : (AmbientMode(display) ? "ambient adjusted" : "fixed level"), nits);
   printf("Background job: %s\n", AgentRunning() ? "running" : "NOT running (run ./install.sh)");
@@ -797,7 +872,7 @@ static void PrintHelp(void) {
          "  tbkeep fixed 40     switch to fixed brightness at 40%%\n"
          "  tbkeep light        read ambient sensor without changing brightness\n"
          "  tbkeep try          find the lowest level with no flicker\n"
-         "  tbkeep dim on|fade|off   fade: Intel/T2 default; on: Intel blackout or Apple silicon default; off: native\n"
+         "  tbkeep dim on|fade|off|hold   hold: Intel/T2 default, native timing; fade: Intel hardware off; on: Intel blackout or Apple silicon default; off: native\n"
          "  tbkeep auto         pause the fix (macOS controls the Touch Bar again)\n"
          "  tbkeep uninstall    remove tbkeep completely\n"
          "  tbkeep version      version and Mac model (useful for bug reports)\n",
@@ -871,9 +946,9 @@ int main(int argc, const char *argv[]) {
       return 0;
     }
     if ([command isEqualToString:@"dim"]) {
-      NSString *setting = @{@"on":@"skip", @"fade":@"fade", @"off":@"keep"}[option];
-      if (argc != 3 || !setting || ([option isEqualToString:@"fade"] && display != kIntelHIDDisplay)) {
-        fprintf(stderr, "Use tbkeep dim on|fade|off (fade requires Intel/T2).\n");
+      NSString *setting = @{@"hold":@"hold", @"on":@"skip", @"fade":@"fade", @"off":@"keep"}[option];
+      if (argc != 3 || !setting || (([option isEqualToString:@"fade"] || [option isEqualToString:@"hold"]) && display != kIntelHIDDisplay)) {
+        fprintf(stderr, "Use tbkeep dim on|fade|off|hold (fade and hold require Intel/T2).\n");
         return 1;
       }
       if (!WriteSetting(@"dim", setting)) {

@@ -4,6 +4,8 @@
 #include <assert.h>
 static unsigned writes, reads;
 static uint8_t step = 1;
+static unsigned factor = 1000;
+static BOOL offDuringConfirm;
 static BOOL ambiguousOff, rejectWrite, badCaps, rejectRead;
 static IOHIDManagerRef managerCreate(CFAllocatorRef a, IOOptionBits b) {
   (void)a; (void)b;
@@ -20,9 +22,10 @@ static IOReturn fakeRead(IOHIDDeviceRef device, IOHIDReportType type, CFIndex re
   memset(bytes, 0, *length);
   bytes[0] = report;
   if (report == 4 && *length == 116) {
+    if (offDuringConfirm) step = 4;
     bytes[1] = !badCaps; bytes[3] = 1; bytes[4] = 10; bytes[9] = 100;
   } else if (report == 1 && *length == 11) {
-    bytes[1] = 5; bytes[2] = step; bytes[7] = 0xe8; bytes[8] = 3;
+    bytes[1] = 5; bytes[2] = step; bytes[7] = factor & 255; bytes[8] = factor >> 8;
   } else return kIOReturnError;
   return 0;
 }
@@ -30,9 +33,13 @@ static IOReturn fakeWrite(IOHIDDeviceRef device, IOHIDReportType type, CFIndex r
                           const uint8_t *bytes, CFIndex length) {
   (void)device;
   assert(type == kIOHIDReportTypeFeature && report == 1 && length == 11);
-  assert(bytes[0] == 1 && bytes[1] == 5 && (bytes[2] == 1 || bytes[2] == 4));
+  assert(bytes[0] == 1 && bytes[1] == 5 && (bytes[2] == 1 || bytes[2] == 2 || bytes[2] == 4));
   writes++;
   if (rejectWrite) return kIOReturnError;
+  if (bytes[2] == 2) {
+    assert(step == 2 && factor == 150 && bytes[7] == 232 && bytes[8] == 3);
+    factor = 1000;
+  }
   step = bytes[2];
   if (ambiguousOff && step == 4) return kIOReturnError;
   return 0;
@@ -81,11 +88,11 @@ int main(void) {
     assert(getenv("TBKEEP_DIR") && [SupportDir() hasSuffix:@"/mock-settings"]);
     assert(![NSFileManager.defaultManager fileExistsAtPath:SupportDir()]);
     assert(SavedLevel() == 0.6 && AmbientMode(kIntelHIDDisplay));
-    assert(IdleSetting(3) == AppleSkip && IdleSetting(kIntelHIDDisplay) == IntelFade);
+    assert(IdleSetting(3) == AppleSkip && IdleSetting(kIntelHIDDisplay) == IntelHold);
     assert(WriteSetting(@"dim", @"skip") && IdleSetting(kIntelHIDDisplay) == IntelOverlay);
     assert(WriteSetting(@"dim", @"overlay") && IdleSetting(kIntelHIDDisplay) == IntelOverlay);
     assert(WriteSetting(@"dim", @"fade") && IdleSetting(kIntelHIDDisplay) == IntelFade);
-    assert(WriteSetting(@"dim", @"keep") && IdleSetting(3) == NativeIdle);
+    assert(WriteSetting(@"dim", @"keep") && IdleSetting(3) == NativeIdle && IdleSetting(kIntelHIDDisplay) == NativeIdle);
     assert(SaveLevel(@"0.70", @"ambient") && AmbientMode(kIntelHIDDisplay) && !AmbientMode(3));
     assert(SaveLevel(@"auto", @"fixed") && isnan(SavedLevel()));
     for (int floor = 5; floor <= 100; ++floor) {
@@ -186,6 +193,82 @@ int main(void) {
     [k updateIdle];
     assert(!k.blackBar && !k.inputTimer && writes == before);
     puts("PASS simulated overlay, input and dim off without hardware writes");
+    assert(WriteSetting(@"dim", @"hold") && IdleSetting(kIntelHIDDisplay) == IntelHold);
+    assert(IdleSetting(3) == NativeIdle && SaveLevel(@"0.20", @"ambient"));
+    Sim *h = [Sim new];
+    h.hold = YES;
+    h.display = kIntelHIDDisplay;
+    for (int scenario = 0; scenario < 11; scenario++) {
+      before = writes;
+      step = 1; factor = 1000;
+      h.idle = 0; [h pollHold];
+      assert(!h.holdTimer && !h.holdDevice && !h.holdDone);
+      h.idle = scenario == 0 ? 44.96 : 59.96;
+      if (scenario != 2) {
+        [h pollHold];
+        assert(h.holdTimer && h.holdDevice);
+      }
+      h.idle = scenario == 0 ? 45 : 60;
+      step = 2; factor = 150;
+      if (scenario == 3) step = 4;
+      if (scenario == 4) factor = 200;
+      if (scenario == 5) h.idle = 0;
+      if (scenario == 6) offDuringConfirm = YES;
+      if (scenario == 7) rejectWrite = YES;
+      if (scenario == 8) assert(WriteSetting(@"level", @"auto"));
+      if (scenario == 9) [h handleSleep:YES reason:1];
+      if (scenario == 10) h.idle = 181;
+      [h pollHold];
+      [h pollHold];
+      assert(!h.holdDevice && !h.holdTimer);
+      assert(writes == before + (scenario < 2 || scenario == 7));
+      if (scenario < 2) assert(step == 2 && factor == 1000);
+      if (scenario == 6) assert(step == 4);
+      offDuringConfirm = rejectWrite = NO;
+      if (scenario == 8) assert(WriteSetting(@"level", @"0.20"));
+      if (scenario == 9) [h handleSleep:NO reason:1];
+    }
+    step = 1; factor = 1000; h.idle = 32;
+    before = writes;
+    [h tick];
+    assert(h.holdTimer && h.holdDevice);
+    assert(h.holdTimer.timeInterval == 0.1);
+    h.idle = 59.95;
+    [h pollHold];
+    assert(h.holdTimer.timeInterval == 0.0125);
+    step = 2; factor = 150;
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
+    assert(writes == before + 1 && factor == 1000 && !h.holdTimer && !h.holdDevice);
+    step = 4;
+    [h tick];
+    step = 1; h.idle = 0;
+    [h tick];
+    assert(!h.holdDone && writes == before + 1);
+    h.idle = 42; [h pollHold];
+    step = 2; factor = 150; h.idle = 45; [h pollHold];
+    assert(writes == before + 1 && !h.holdTimer);
+    puts("PASS stale active sample rejected");
+    for (int cycle = 0; cycle < 7; cycle++) {
+      [h stopHold];
+      if (!cycle) h.observedDimIdle = 0;
+      double dimAt = (double[]){60.003,60.003,45.003,45.003,30.003,52.003,52.003}[cycle];
+      double detected = 0;
+      unsigned count = reads;
+      before = writes;
+      step = 1; factor = 1000;
+      for (h.idle = 10; h.idle < dimAt + 1; h.idle += h.holdTimer.timeInterval) {
+        if (h.idle >= dimAt) { step = 2; factor = 150; }
+        [h pollHold];
+        if (!h.holdTimer) { detected = h.idle; break; }
+      }
+      assert(writes == before + 1 && factor == 1000 && detected >= dimAt);
+      assert(detected - dimAt <= (cycle == 5 ? 0.101 : 0.013));
+      if (cycle) assert(reads - count < 750);
+      printf("Simulated cycle %d: %u HID reads, %.1f ms to detect dim\n",
+             cycle + 1, reads - count, 1000 * (detected - dimAt));
+    }
+    puts("PASS live timer dispatch, native off and rearm without wake writes");
+    puts("PASS Intel hold at 45/60s, native off race, startup, input, failure, auto, suspend and timeout");
   }
   return 0;
 }

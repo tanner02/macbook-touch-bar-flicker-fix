@@ -48,7 +48,7 @@ The display ID comes from `-[DFRBrightnessClient getDFRDisplayID]` and is cross-
 Settings live in `~/Library/Application Support/tbkeep/`:
 
 - `level` holds a value such as `0.60`, or `auto` when the fix is paused.
-- `dim` holds `skip`, `fade`, or `keep`. With no saved setting, Apple silicon uses `skip` and Intel/T2 uses `fade`.
+- `dim` holds `skip`, `hold`, `fade`, or `keep`. With no saved setting, Apple silicon uses `skip` and Intel/T2 uses `hold`.
 
 Before it starts, tbkeep checks that every Apple class and method it uses exists. If a future macOS removes any of them, `tbkeep run` exits with status 0. The LaunchAgent's `KeepAlive` → `SuccessfulExit = false` rule means it is not restarted, and the Touch Bar keeps Apple's normal behaviour.
 
@@ -91,7 +91,11 @@ On Intel/T2, `tbkeep N` saves the floor in `level` and selects `ambient` in `mod
 
 ### Idle behavior
 
-The Intel/T2 default, `tbkeep dim fade`, checks for normal power and full scaling after 59 seconds of inactivity. It sends HID report 1 directly from step 1 to 4, skipping step 2. On input it restores step 1 and factor 1000, then checks the result. A `wake-pending` file lets the agent recover after a restart. The agent tracks system sleep, screen sleep and inactive sessions independently. Work resumes after all three clear. If a hardware off request reports failure after recording the wake marker, the agent attempts recovery before another fade. An explicit `dim off` preserves native handling.
+The optional Intel/T2 mode `tbkeep dim fade` checks for normal power and full scaling after 59 seconds of inactivity. It sends HID report 1 directly from step 1 to 4, skipping step 2. On input it restores step 1 and factor 1000, then checks the result. A `wake-pending` file lets the agent recover after a restart. The agent tracks system sleep, screen sleep and inactive sessions independently. Work resumes after all three clear. If a hardware off request reports failure after recording the wake marker, the agent attempts recovery before another fade. An explicit `dim off` preserves native handling.
+
+The Intel/T2 default `tbkeep dim hold` watches HID report 1 between 10 and 180 seconds of inactivity. It checks every 12.5 ms within 600 ms of 30, 45 and 60 seconds and the last observed dim time. Elsewhere it checks every 50 ms initially and every 100 ms after learning the timing. These times only adjust sampling frequency. A hardware transition is required for a write. A changed timeout can briefly expose the dim stage. Timing is learned in memory and resets when the process restarts. It requires a normal reading first. When macOS requests step 2 at factor 150, the agent confirms manual control and rechecks the report and inactivity before requesting step 2 at factor 1000 once. It stops polling on dim, off, failure or suspension. It issues no wake command. Polling can miss a transition or allow a brief brightness dip. A final race with macOS remains possible because the read and write are separate.
+
+On MacBookPro15,2 with Sequoia 15.8.3, a one-shot probe saw step 2 at 60.02 seconds, confirmed factor 1000 at 60.03 seconds and observed native step 4 at 75.02 seconds. This verifies report values only. Visible flicker and wake behavior need separate testing.
 
 With `tbkeep dim on`, the agent presents a black modal NSTouchBar after 59 seconds without input, just before the fade observed at 60 seconds on MacBookPro15,2. Other systems may have different timing. The overlay leaves hardware power management to macOS. It checks for input every 50 ms while visible and has no timed reveal. Input, sleep, session changes, `dim off` and `auto` dismiss it. If the private AppKit methods are unavailable, native dimming continues.
 
