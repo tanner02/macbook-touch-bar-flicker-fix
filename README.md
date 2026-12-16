@@ -76,6 +76,7 @@ Brightness values range from 5 to 100. A fresh install uses a 60% minimum on Int
 | Command | Intel/T2 | Apple silicon |
 |---|---|---|
 | `tbkeep dim fade` | **Default.** After 59 seconds without input, fades directly to hardware off, skipping the 15% dim stage | Unavailable |
+| `tbkeep dim hold` | Experimental. Keeps the current brightness during native dimming and lets macOS turn the bar off and wake it. Try this if dimming starts before 59 seconds. | Unavailable |
 | `tbkeep dim on` | Shows an instant black overlay after 59 seconds. macOS handles hardware sleep | **Default.** Requests off when macOS starts dimming |
 | `tbkeep dim off` | Keeps native dimming and sleep | Keeps native dimming and sleep |
 
