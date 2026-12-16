@@ -30,7 +30,7 @@ Low brightness can trigger flicker on a worn Touch Bar. tbkeep holds a fixed bri
 
 This fork incorporates [upstream v1.3.0](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix/releases/tag/v1.3.0) sleep and update safeguards. The installer preserves saved settings and rolls back the previous helper and login configuration if the replacement fails to load. On Intel/T2, `tbkeep 50` still sets an automatic minimum and `tbkeep fixed 50` holds a constant level.
 
-This fork incorporates [upstream v1.3.0](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix/releases/tag/v1.3.0) sleep and update safeguards. The installer preserves saved settings and rolls back the previous helper and login configuration if the replacement fails to load. On Intel/T2, `tbkeep 50` still sets an automatic minimum and `tbkeep fixed 50` holds a constant level.
+To update, run `./install.sh` from the new version while logged in to the account that installed tbkeep. It replaces and restarts that account’s background job and keeps the saved settings. The installer checks that the same process stays running across two startup checks. Each macOS account has its own installation and updates separately.
 
 1. Open **Terminal**: press `Cmd + Space`, type `Terminal`, then press `Return`.
 2. Copy these three lines, paste them into Terminal and press `Return`:
